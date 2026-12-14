@@ -1,4 +1,3 @@
-const https = require('https');
 const zlib = require('zlib');
 
 const CONFIG = {
@@ -71,50 +70,30 @@ async function extractTvgIds(url) {
 }
 
 async function downloadAndParseJson(url) {
-  return new Promise((resolve, reject) => {
-    console.log('Downloading JSON EPG...');
+  console.log('Downloading JSON EPG...');
 
-    const handleResponse = (res) => {
-      if ([301, 302, 307, 308].includes(res.statusCode)) {
-        console.log('Following redirect...');
-        https.get(res.headers.location, handleResponse).on('error', reject);
-        return;
-      }
-
-      if (res.statusCode !== 200) {
-        reject(new Error(`HTTP ${res.statusCode}`));
-        return;
-      }
-
-      const chunks = [];
-      const gunzip = zlib.createGunzip();
-
-      res.pipe(gunzip);
-
-      gunzip.on('data', chunk => chunks.push(chunk));
-
-      gunzip.on('end', () => {
-        try {
-          const jsonText = Buffer.concat(chunks).toString('utf-8');
-          console.log(`Decompressed: ${(jsonText.length / 1024 / 1024).toFixed(1)} MB`);
-          const data = JSON.parse(jsonText);
-          resolve(data);
-        } catch (err) {
-          reject(new Error(`Parse error: ${err.message}`));
-        }
-      });
-
-      gunzip.on('error', (err) => {
-        reject(new Error(`Gunzip error: ${err.message}`));
-      });
-
-      res.on('error', (err) => {
-        reject(new Error(`Download error: ${err.message}`));
-      });
-    };
-
-    https.get(url, handleResponse).on('error', reject);
+  const response = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+    },
+    redirect: 'follow'
   });
+
+  if (!response.ok) {
+    throw new Error(`Failed to download EPG: HTTP ${response.status}`);
+  }
+
+  const arrayBuffer = await response.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+
+  // Check for Gzip magic bytes (0x1f 0x8b) before decompressing
+  const isGzipped = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
+  const jsonBuffer = isGzipped ? zlib.gunzipSync(buffer) : buffer;
+
+  const jsonText = jsonBuffer.toString('utf-8');
+  console.log(`Loaded JSON: ${(jsonText.length / 1024 / 1024).toFixed(1)} MB`);
+
+  return JSON.parse(jsonText);
 }
 
 function buildEpgFromJson(epgData, tvgIds) {
@@ -259,4 +238,3 @@ async function fetchUrl(url) {
 
   return await response.text();
 }
-
