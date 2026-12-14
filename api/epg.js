@@ -29,10 +29,11 @@ module.exports = async (req, res) => {
     console.log('Starting EPG build from JSON...');
     console.log(`Playlist URL: ${playlistUrl}`);
 
-    const tvgIds = await extractTvgIds(playlistUrl);
-    console.log(`Found ${tvgIds.size} tvg-ids`);
+    // Maps normalizedKey -> Set of original M3U tvg-ids
+    const m3uIdMap = await extractTvgIds(playlistUrl);
+    console.log(`Found ${m3uIdMap.size} unique normalized tvg-ids`);
 
-    if (tvgIds.size === 0) {
+    if (m3uIdMap.size === 0) {
       return res.status(400).json({
         error: 'No tvg-id attributes found in playlist (or playlist returned empty)',
         playlistUrl
@@ -45,21 +46,15 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-    console.log(`EPG format version: ${epgData.v}`);
-    console.log(`String pool size: ${epgData.sp ? epgData.sp.length : 0}`);
-    console.log(`Channels: ${epgData.c ? epgData.c.length : 0}`);
-    console.log(`Programmes: ${epgData.p ? epgData.p.length : 0}`);
-
-    const { xml: epgXml, stats } = buildEpgFromJson(epgData, tvgIds);
+    const { xml: epgXml, stats } = buildEpgFromJson(epgData, m3uIdMap);
     console.log('Built filtered EPG');
 
-    // Visit ?playlist=YOUR_URL&debug=1 in your browser to inspect IDs and stats
     if (req.query.debug === '1') {
       return res.status(200).json({
         stats,
-        m3uTvgIdsCount: tvgIds.size,
-        sampleM3uIds: Array.from(tvgIds).slice(0, 15),
-        sampleEpgJsonIds: (epgData.c || []).slice(0, 15).map(c => c.i),
+        m3uUniqueNormalizedCount: m3uIdMap.size,
+        sampleM3uNormalized: Array.from(m3uIdMap.entries()).slice(0, 10).map(([k, v]) => ({ key: k, originalIds: Array.from(v) })),
+        sampleEpgNormalized: (epgData.c || []).slice(0, 10).map(c => ({ original: c.i, key: normalizeChannelKey(c.i) })),
         xmlPreview: epgXml.slice(0, 1500)
       });
     }
@@ -76,17 +71,46 @@ module.exports = async (req, res) => {
   }
 };
 
+// Turns both "MBC.1.HD.ae" and "mbc1.ae@hd" into "mbc1|ae"
+function normalizeChannelKey(id) {
+  if (!id) return '';
+  // Remove @sd, @hd, @fhd, etc.
+  let clean = id.trim().toLowerCase().split('@')[0];
+  const parts = clean.split('.');
+  
+  // Extract 2-3 letter country code if present at the end (e.g., .pt, .ae, .uk, .us)
+  let country = '';
+  if (parts.length > 1 && /^[a-z]{2,3}$/.test(parts[parts.length - 1])) {
+    country = parts.pop();
+  }
+
+  // Remove quality tags and non-alphanumeric characters from channel name
+  const name = parts
+    .filter(p => !['hd', 'sd', 'fhd', 'uhd', '4k', 'hevc', 'h265'].includes(p))
+    .join('')
+    .replace(/[^a-z0-9]/g, '');
+
+  return country ? `${name}|${country}` : name;
+}
+
 async function extractTvgIds(url) {
   const content = await fetchUrl(url);
-  const tvgIds = new Set();
+  const idMap = new Map();
   const regex = /tvg-id="([^"]+)"/gi;
   let match;
 
   while ((match = regex.exec(content)) !== null) {
-    if (match[1]) tvgIds.add(match[1].trim().toLowerCase());
+    const rawId = match[1] ? match[1].trim() : '';
+    if (!rawId) continue;
+
+    const key = normalizeChannelKey(rawId);
+    if (!key) continue;
+
+    if (!idMap.has(key)) idMap.set(key, new Set());
+    idMap.get(key).add(rawId);
   }
 
-  return tvgIds;
+  return idMap;
 }
 
 async function downloadAndParseJson(url) {
@@ -115,32 +139,43 @@ async function downloadAndParseJson(url) {
   return JSON.parse(jsonText);
 }
 
-function buildEpgFromJson(epgData, tvgIds) {
+function buildEpgFromJson(epgData, m3uIdMap) {
   const output = ['<?xml version="1.0" encoding="utf-8"?>', '<tv>'];
   const seenChannels = new Set();
   const seenProgrammes = new Set();
 
   let stats = { channels: 0, programmes: 0, filtered: 0 };
-
   const stringPool = epgData.sp || [];
+
+  // Cache normalized keys for the string pool so we don't recompute 1.6 million times
+  const poolKeyCache = new Array(stringPool.length);
+  for (let i = 0; i < stringPool.length; i++) {
+    const key = normalizeChannelKey(stringPool[i]);
+    poolKeyCache[i] = m3uIdMap.has(key) ? key : null;
+  }
 
   if (epgData.c && Array.isArray(epgData.c)) {
     for (const channel of epgData.c) {
-      const channelId = channel.i;
-      if (!channelId) continue;
+      const epgChannelId = channel.i;
+      if (!epgChannelId) continue;
 
-      const normalizedId = channelId.trim().toLowerCase();
-      if (!tvgIds.has(normalizedId)) continue;
-      if (seenChannels.has(normalizedId)) continue;
-      seenChannels.add(normalizedId);
+      const key = normalizeChannelKey(epgChannelId);
+      const matchedM3uIds = m3uIdMap.get(key);
+      if (!matchedM3uIds) continue;
 
-      let xml = `<channel id="${safeEscapeXml(channelId)}">`;
-      if (channel.n) xml += `<display-name>${safeEscapeXml(channel.n)}</display-name>`;
-      if (channel.ic) xml += `<icon src="${safeEscapeXml(channel.ic)}" />`;
-      xml += `</channel>`;
+      // Output a <channel> entry for each matching M3U tvg-id (e.g., both @sd and @hd)
+      for (const m3uId of matchedM3uIds) {
+        if (seenChannels.has(m3uId)) continue;
+        seenChannels.add(m3uId);
 
-      output.push(`  ${xml}`);
-      stats.channels++;
+        let xml = `<channel id="${safeEscapeXml(m3uId)}">`;
+        if (channel.n) xml += `<display-name>${safeEscapeXml(channel.n)}</display-name>`;
+        if (channel.ic) xml += `<icon src="${safeEscapeXml(channel.ic)}" />`;
+        xml += `</channel>`;
+
+        output.push(`  ${xml}`);
+        stats.channels++;
+      }
     }
   }
 
@@ -150,27 +185,17 @@ function buildEpgFromJson(epgData, tvgIds) {
   const pastCutoff = now - (CONFIG.daysPast * 24 * 60 * 60 * 1000);
 
   if (epgData.p && Array.isArray(epgData.p)) {
-    let processedCount = 0;
-
     for (const prog of epgData.p) {
-      processedCount++;
-
-      if (processedCount % 50000 === 0) {
-        console.log(`  Processed ${processedCount} programmes, added ${stats.programmes}...`);
-      }
-
       const channelIdx = prog[0];
-      const start = prog[1];
-      const stop = prog[2];
-      const title = prog[3];
-      const subtitle = prog[4] || null;
-      const desc = prog[5] || null;
+      const matchedKey = poolKeyCache[channelIdx];
 
-      const channelId = stringPool[channelIdx];
-      if (!channelId || !tvgIds.has(channelId.trim().toLowerCase())) {
+      if (!matchedKey) {
         stats.filtered++;
         continue;
       }
+
+      const start = prog[1];
+      const stop = prog[2];
 
       if (CONFIG.daysPast > 0 && stop) {
         const stopDate = parseXmltvTime(stop);
@@ -180,18 +205,25 @@ function buildEpgFromJson(epgData, tvgIds) {
         }
       }
 
-      const progKey = `${channelId.toLowerCase()}_${start}_${stop}`;
-      if (seenProgrammes.has(progKey)) continue;
-      seenProgrammes.add(progKey);
+      const title = prog[3];
+      const subtitle = prog[4] || null;
+      const desc = prog[5] || null;
+      const matchedM3uIds = m3uIdMap.get(matchedKey);
 
-      let xml = `<programme channel="${safeEscapeXml(channelId)}" start="${start} +0000" stop="${stop} +0000">`;
-      if (title) xml += `<title>${safeEscapeXml(title)}</title>`;
-      if (subtitle) xml += `<sub-title>${safeEscapeXml(subtitle)}</sub-title>`;
-      if (desc) xml += `<desc>${safeEscapeXml(desc)}</desc>`;
-      xml += `</programme>`;
+      for (const m3uId of matchedM3uIds) {
+        const progKey = `${m3uId}_${start}_${stop}`;
+        if (seenProgrammes.has(progKey)) continue;
+        seenProgrammes.add(progKey);
 
-      output.push(`  ${xml}`);
-      stats.programmes++;
+        let xml = `<programme channel="${safeEscapeXml(m3uId)}" start="${start} +0000" stop="${stop} +0000">`;
+        if (title) xml += `<title>${safeEscapeXml(title)}</title>`;
+        if (subtitle) xml += `<sub-title>${safeEscapeXml(subtitle)}</sub-title>`;
+        if (desc) xml += `<desc>${safeEscapeXml(desc)}</desc>`;
+        xml += `</programme>`;
+
+        output.push(`  ${xml}`);
+        stats.programmes++;
+      }
     }
   }
 
@@ -236,7 +268,7 @@ function unescapeXml(str) {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replace(/'/g, "'");
 }
 
 function safeEscapeXml(str) {
