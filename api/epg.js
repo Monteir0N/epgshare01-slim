@@ -1,7 +1,16 @@
 const zlib = require('zlib');
 
 const CONFIG = {
-  jsonEpgUrl: 'https://github.com/Monteir0N/epgshare01-slim/raw/refs/heads/main/epg.json.gz',
+  jsonEpgUrl: [
+    'https://github.com',
+    'Monteir0N',
+    'epgshare01-slim',
+    'raw',
+    'refs',
+    'heads',
+    'main',
+    'epg.json.gz'
+  ].join('/'),
   daysPast: 1,
   daysFuture: 0
 };
