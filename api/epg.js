@@ -11,8 +11,8 @@ const CONFIG = {
     'main',
     'epg.json.gz'
   ].join('/'),
-  daysPast: 1,
-  daysFuture: 0
+  daysPast: 0,
+  daysFuture: 1
 };
 
 module.exports = async (req, res) => {
@@ -27,9 +27,6 @@ module.exports = async (req, res) => {
     }
 
     console.log('Starting EPG build from JSON...');
-    console.log(`Playlist URL: ${playlistUrl}`);
-
-    // Maps normalizedKey -> Set of original M3U tvg-ids
     const m3uIdMap = await extractTvgIds(playlistUrl);
     console.log(`Found ${m3uIdMap.size} unique normalized tvg-ids`);
 
@@ -47,23 +44,25 @@ module.exports = async (req, res) => {
     }
 
     const { xml: epgXml, stats } = buildEpgFromJson(epgData, m3uIdMap);
-    console.log('Built filtered EPG');
+    const uncompressedMb = (Buffer.byteLength(epgXml, 'utf-8') / 1024 / 1024).toFixed(2);
+    const compressed = zlib.gzipSync(epgXml);
+    const compressedMb = (compressed.length / 1024 / 1024).toFixed(2);
+
+    console.log(`Built EPG: ${uncompressedMb} MB raw -> ${compressedMb} MB gzipped`);
 
     if (req.query.debug === '1') {
       return res.status(200).json({
         stats,
-        m3uUniqueNormalizedCount: m3uIdMap.size,
-        sampleM3uNormalized: Array.from(m3uIdMap.entries()).slice(0, 10).map(([k, v]) => ({ key: k, originalIds: Array.from(v) })),
-        sampleEpgNormalized: (epgData.c || []).slice(0, 10).map(c => ({ original: c.i, key: normalizeChannelKey(c.i) })),
+        uncompressedMb,
+        compressedMb,
         xmlPreview: epgXml.slice(0, 1500)
       });
     }
 
-    const compressed = zlib.gzipSync(epgXml);
-
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition', 'attachment; filename="epg.xml.gz"');
-    res.send(compressed);
+    res.setHeader('Content-Length', compressed.length);
+    return res.status(200).send(compressed);
 
   } catch (error) {
     console.error('Error:', error);
@@ -71,20 +70,16 @@ module.exports = async (req, res) => {
   }
 };
 
-// Turns both "MBC.1.HD.ae" and "mbc1.ae@hd" into "mbc1|ae"
 function normalizeChannelKey(id) {
   if (!id) return '';
-  // Remove @sd, @hd, @fhd, etc.
   let clean = id.trim().toLowerCase().split('@')[0];
   const parts = clean.split('.');
   
-  // Extract 2-3 letter country code if present at the end (e.g., .pt, .ae, .uk, .us)
   let country = '';
   if (parts.length > 1 && /^[a-z]{2,3}$/.test(parts[parts.length - 1])) {
     country = parts.pop();
   }
 
-  // Remove quality tags and non-alphanumeric characters from channel name
   const name = parts
     .filter(p => !['hd', 'sd', 'fhd', 'uhd', '4k', 'hevc', 'h265'].includes(p))
     .join('')
@@ -147,7 +142,6 @@ function buildEpgFromJson(epgData, m3uIdMap) {
   let stats = { channels: 0, programmes: 0, filtered: 0 };
   const stringPool = epgData.sp || [];
 
-  // Cache normalized keys for the string pool so we don't recompute 1.6 million times
   const poolKeyCache = new Array(stringPool.length);
   for (let i = 0; i < stringPool.length; i++) {
     const key = normalizeChannelKey(stringPool[i]);
@@ -163,7 +157,6 @@ function buildEpgFromJson(epgData, m3uIdMap) {
       const matchedM3uIds = m3uIdMap.get(key);
       if (!matchedM3uIds) continue;
 
-      // Output a <channel> entry for each matching M3U tvg-id (e.g., both @sd and @hd)
       for (const m3uId of matchedM3uIds) {
         if (seenChannels.has(m3uId)) continue;
         seenChannels.add(m3uId);
@@ -179,10 +172,9 @@ function buildEpgFromJson(epgData, m3uIdMap) {
     }
   }
 
-  console.log(`Added ${stats.channels} channels, now processing programmes...`);
-
   const now = Date.now();
-  const pastCutoff = now - (CONFIG.daysPast * 24 * 60 * 60 * 1000);
+  const pastCutoff = CONFIG.daysPast >= 0 ? now - (CONFIG.daysPast * 24 * 60 * 60 * 1000) : null;
+  const futureCutoff = CONFIG.daysFuture > 0 ? now + (CONFIG.daysFuture * 24 * 60 * 60 * 1000) : null;
 
   if (epgData.p && Array.isArray(epgData.p)) {
     for (const prog of epgData.p) {
@@ -197,9 +189,17 @@ function buildEpgFromJson(epgData, m3uIdMap) {
       const start = prog[1];
       const stop = prog[2];
 
-      if (CONFIG.daysPast > 0 && stop) {
+      if (pastCutoff !== null && stop) {
         const stopDate = parseXmltvTime(stop);
         if (stopDate && stopDate.getTime() < pastCutoff) {
+          stats.filtered++;
+          continue;
+        }
+      }
+
+      if (futureCutoff !== null && start) {
+        const startDate = parseXmltvTime(start);
+        if (startDate && startDate.getTime() > futureCutoff) {
           stats.filtered++;
           continue;
         }
@@ -229,8 +229,6 @@ function buildEpgFromJson(epgData, m3uIdMap) {
 
   output.push('</tv>');
 
-  console.log(`Stats: ${stats.channels} channels, ${stats.programmes} programmes, ${stats.filtered} filtered`);
-
   return { xml: output.join('\n'), stats };
 }
 
@@ -239,12 +237,14 @@ function parseXmltvTime(timeStr) {
   try {
     const datePart = timeStr.substring(0, 14);
     return new Date(
-      parseInt(datePart.substring(0, 4)),
-      parseInt(datePart.substring(4, 6)) - 1,
-      parseInt(datePart.substring(6, 8)),
-      parseInt(datePart.substring(8, 10)),
-      parseInt(datePart.substring(10, 12)),
-      parseInt(datePart.substring(12, 14))
+      Date.UTC(
+        parseInt(datePart.substring(0, 4)),
+        parseInt(datePart.substring(4, 6)) - 1,
+        parseInt(datePart.substring(6, 8)),
+        parseInt(datePart.substring(8, 10)),
+        parseInt(datePart.substring(10, 12)),
+        parseInt(datePart.substring(12, 14))
+      )
     );
   } catch {
     return null;
@@ -268,7 +268,7 @@ function unescapeXml(str) {
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
-    .replace(/'/g, "'");
+    .replace(/&apos;/g, "'");
 }
 
 function safeEscapeXml(str) {
