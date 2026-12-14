@@ -26,10 +26,7 @@ module.exports = async (req, res) => {
       });
     }
 
-    console.log('Starting EPG build from JSON...');
     const m3uIdMap = await extractTvgIds(playlistUrl);
-    console.log(`Found ${m3uIdMap.size} unique normalized tvg-ids`);
-
     if (m3uIdMap.size === 0) {
       return res.status(400).json({
         error: 'No tvg-id attributes found in playlist (or playlist returned empty)',
@@ -38,27 +35,32 @@ module.exports = async (req, res) => {
     }
 
     const epgData = await downloadAndParseJson(CONFIG.jsonEpgUrl);
-
     if (!epgData || !epgData.v) {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
     const { xml: epgXml, stats } = buildEpgFromJson(epgData, m3uIdMap);
-    const uncompressedMb = (Buffer.byteLength(epgXml, 'utf-8') / 1024 / 1024).toFixed(2);
-    const compressed = zlib.gzipSync(epgXml);
-    const compressedMb = (compressed.length / 1024 / 1024).toFixed(2);
-
-    console.log(`Built EPG: ${uncompressedMb} MB raw -> ${compressedMb} MB gzipped`);
+    const xmlBuffer = Buffer.from(epgXml, 'utf-8');
+    const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
     if (req.query.debug === '1') {
       return res.status(200).json({
         stats,
         uncompressedMb,
-        compressedMb,
+        sampleRawStart: epgData.p && epgData.p[0] ? epgData.p[0][1] : null,
         xmlPreview: epgXml.slice(0, 1500)
       });
     }
 
+    // Serve plain XML if under Vercel's 4.2 MB safe limit (unless &gz=1 is requested)
+    if (req.query.gz !== '1' && xmlBuffer.length < 4.2 * 1024 * 1024) {
+      res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="epg.xml"');
+      return res.status(200).send(xmlBuffer);
+    }
+
+    // Fallback to Gzip if larger than 4.2 MB or &gz=1 is passed
+    const compressed = zlib.gzipSync(xmlBuffer);
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition', 'attachment; filename="epg.xml.gz"');
     res.setHeader('Content-Length', compressed.length);
@@ -109,8 +111,6 @@ async function extractTvgIds(url) {
 }
 
 async function downloadAndParseJson(url) {
-  console.log('Downloading JSON EPG...');
-
   const response = await fetch(url, {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
@@ -128,14 +128,14 @@ async function downloadAndParseJson(url) {
   const isGzipped = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
   const jsonBuffer = isGzipped ? zlib.gunzipSync(buffer) : buffer;
 
-  const jsonText = jsonBuffer.toString('utf-8');
-  console.log(`Loaded JSON: ${(jsonText.length / 1024 / 1024).toFixed(1)} MB`);
-
-  return JSON.parse(jsonText);
+  return JSON.parse(jsonBuffer.toString('utf-8'));
 }
 
 function buildEpgFromJson(epgData, m3uIdMap) {
-  const output = ['<?xml version="1.0" encoding="utf-8"?>', '<tv>'];
+  const output = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<tv generator-info-name="epgshare01-slim">'
+  ];
   const seenChannels = new Set();
   const seenProgrammes = new Set();
 
@@ -161,9 +161,10 @@ function buildEpgFromJson(epgData, m3uIdMap) {
         if (seenChannels.has(m3uId)) continue;
         seenChannels.add(m3uId);
 
+        const displayName = safeEscapeXml(channel.n || m3uId);
         let xml = `<channel id="${safeEscapeXml(m3uId)}">`;
-        if (channel.n) xml += `<display-name>${safeEscapeXml(channel.n)}</display-name>`;
-        if (channel.ic) xml += `<icon src="${safeEscapeXml(channel.ic)}" />`;
+        xml += `<display-name>${displayName}</display-name>`;
+        if (channel.ic) xml += `<icon src="${safeEscapeXml(channel.ic)}"/>`;
         xml += `</channel>`;
 
         output.push(`  ${xml}`);
@@ -186,39 +187,44 @@ function buildEpgFromJson(epgData, m3uIdMap) {
         continue;
       }
 
-      const start = prog[1];
-      const stop = prog[2];
+      const startFormatted = formatXmltvTime(prog[1]);
+      const stopFormatted = formatXmltvTime(prog[2]);
 
-      if (pastCutoff !== null && stop) {
-        const stopDate = parseXmltvTime(stop);
+      if (!startFormatted || !stopFormatted) {
+        stats.filtered++;
+        continue;
+      }
+
+      if (pastCutoff !== null) {
+        const stopDate = parseXmltvTime(stopFormatted);
         if (stopDate && stopDate.getTime() < pastCutoff) {
           stats.filtered++;
           continue;
         }
       }
 
-      if (futureCutoff !== null && start) {
-        const startDate = parseXmltvTime(start);
+      if (futureCutoff !== null) {
+        const startDate = parseXmltvTime(startFormatted);
         if (startDate && startDate.getTime() > futureCutoff) {
           stats.filtered++;
           continue;
         }
       }
 
-      const title = prog[3];
-      const subtitle = prog[4] || null;
-      const desc = prog[5] || null;
+      const title = safeEscapeXml(prog[3] || 'No Title');
+      const subtitle = prog[4] ? safeEscapeXml(prog[4]) : null;
+      const desc = prog[5] ? safeEscapeXml(prog[5]) : null;
       const matchedM3uIds = m3uIdMap.get(matchedKey);
 
       for (const m3uId of matchedM3uIds) {
-        const progKey = `${m3uId}_${start}_${stop}`;
+        const progKey = `${m3uId}_${startFormatted}_${stopFormatted}`;
         if (seenProgrammes.has(progKey)) continue;
         seenProgrammes.add(progKey);
 
-        let xml = `<programme channel="${safeEscapeXml(m3uId)}" start="${start} +0000" stop="${stop} +0000">`;
-        if (title) xml += `<title>${safeEscapeXml(title)}</title>`;
-        if (subtitle) xml += `<sub-title>${safeEscapeXml(subtitle)}</sub-title>`;
-        if (desc) xml += `<desc>${safeEscapeXml(desc)}</desc>`;
+        let xml = `<programme start="${startFormatted}" stop="${stopFormatted}" channel="${safeEscapeXml(m3uId)}">`;
+        xml += `<title>${title}</title>`;
+        if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
+        if (desc) xml += `<desc>${desc}</desc>`;
         xml += `</programme>`;
 
         output.push(`  ${xml}`);
@@ -230,6 +236,15 @@ function buildEpgFromJson(epgData, m3uIdMap) {
   output.push('</tv>');
 
   return { xml: output.join('\n'), stats };
+}
+
+// Guarantees strict "YYYYMMDDHHMMSS +0000" format without duplicate offsets
+function formatXmltvTime(timeVal) {
+  if (!timeVal) return null;
+  const str = timeVal.toString().trim();
+  const match = str.match(/^(\d{14})(?:\s*([+-]\d{4}))?/);
+  if (!match) return null;
+  return `${match[1]} ${match[2] || '+0000'}`;
 }
 
 function parseXmltvTime(timeStr) {
@@ -251,9 +266,14 @@ function parseXmltvTime(timeStr) {
   }
 }
 
+function stripInvalidXmlChars(str) {
+  // Remove illegal XML 1.0 control chars and lone UTF-16 surrogates
+  return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+}
+
 function escapeXml(str) {
   if (!str) return '';
-  return str.toString()
+  return stripInvalidXmlChars(str.toString())
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
