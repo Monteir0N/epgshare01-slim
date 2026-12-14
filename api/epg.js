@@ -2,7 +2,7 @@ const https = require('https');
 const zlib = require('zlib');
 
 const CONFIG = {
-  jsonEpgUrl: 'https://github.com/dtankdempsey2/epgshare01-to-json/raw/refs/heads/main/epg.json.gz',
+  jsonEpgUrl: 'https://github.com',
   daysPast: 1,
   daysFuture: 0
 };
@@ -19,9 +19,17 @@ module.exports = async (req, res) => {
     }
 
     console.log('Starting EPG build from JSON...');
+    console.log(`Playlist URL: ${playlistUrl}`);
 
     const tvgIds = await extractTvgIds(playlistUrl);
     console.log(`Found ${tvgIds.size} tvg-ids`);
+
+    if (tvgIds.size === 0) {
+      return res.status(400).json({
+        error: 'No tvg-id attributes found in playlist (or playlist returned empty)',
+        playlistUrl
+      });
+    }
 
     const epgData = await downloadAndParseJson(CONFIG.jsonEpgUrl);
 
@@ -52,11 +60,11 @@ module.exports = async (req, res) => {
 async function extractTvgIds(url) {
   const content = await fetchUrl(url);
   const tvgIds = new Set();
-  const regex = /tvg-id="([^"]+)"/g;
+  const regex = /tvg-id="([^"]+)"/gi;
   let match;
 
   while ((match = regex.exec(content)) !== null) {
-    if (match[1]) tvgIds.add(match[1]);
+    if (match[1]) tvgIds.add(match[1].trim());
   }
 
   return tvgIds;
@@ -67,8 +75,7 @@ async function downloadAndParseJson(url) {
     console.log('Downloading JSON EPG...');
 
     const handleResponse = (res) => {
-
-      if (res.statusCode === 302 || res.statusCode === 301) {
+      if ([301, 302, 307, 308].includes(res.statusCode)) {
         console.log('Following redirect...');
         https.get(res.headers.location, handleResponse).on('error', reject);
         return;
@@ -235,17 +242,21 @@ function unescapeXml(str) {
 
 function safeEscapeXml(str) {
   if (!str) return '';
-
   return escapeXml(unescapeXml(str));
 }
 
-function fetchUrl(url) {
-  return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => resolve(data));
-      res.on('error', reject);
-    }).on('error', reject);
+async function fetchUrl(url) {
+  const response = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+    },
+    redirect: 'follow'
   });
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch playlist: HTTP ${response.status}`);
+  }
+
+  return await response.text();
 }
+
