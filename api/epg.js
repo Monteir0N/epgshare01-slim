@@ -50,8 +50,19 @@ module.exports = async (req, res) => {
     console.log(`Channels: ${epgData.c ? epgData.c.length : 0}`);
     console.log(`Programmes: ${epgData.p ? epgData.p.length : 0}`);
 
-    const epgXml = buildEpgFromJson(epgData, tvgIds);
+    const { xml: epgXml, stats } = buildEpgFromJson(epgData, tvgIds);
     console.log('Built filtered EPG');
+
+    // Visit ?playlist=YOUR_URL&debug=1 in your browser to inspect IDs and stats
+    if (req.query.debug === '1') {
+      return res.status(200).json({
+        stats,
+        m3uTvgIdsCount: tvgIds.size,
+        sampleM3uIds: Array.from(tvgIds).slice(0, 15),
+        sampleEpgJsonIds: (epgData.c || []).slice(0, 15).map(c => c.i),
+        xmlPreview: epgXml.slice(0, 1500)
+      });
+    }
 
     const compressed = zlib.gzipSync(epgXml);
 
@@ -72,7 +83,7 @@ async function extractTvgIds(url) {
   let match;
 
   while ((match = regex.exec(content)) !== null) {
-    if (match[1]) tvgIds.add(match[1].trim());
+    if (match[1]) tvgIds.add(match[1].trim().toLowerCase());
   }
 
   return tvgIds;
@@ -95,7 +106,6 @@ async function downloadAndParseJson(url) {
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
 
-  // Check for Gzip magic bytes (0x1f 0x8b) before decompressing
   const isGzipped = buffer.length >= 2 && buffer[0] === 0x1f && buffer[1] === 0x8b;
   const jsonBuffer = isGzipped ? zlib.gunzipSync(buffer) : buffer;
 
@@ -117,10 +127,12 @@ function buildEpgFromJson(epgData, tvgIds) {
   if (epgData.c && Array.isArray(epgData.c)) {
     for (const channel of epgData.c) {
       const channelId = channel.i;
+      if (!channelId) continue;
 
-      if (!tvgIds.has(channelId)) continue;
-      if (seenChannels.has(channelId)) continue;
-      seenChannels.add(channelId);
+      const normalizedId = channelId.trim().toLowerCase();
+      if (!tvgIds.has(normalizedId)) continue;
+      if (seenChannels.has(normalizedId)) continue;
+      seenChannels.add(normalizedId);
 
       let xml = `<channel id="${safeEscapeXml(channelId)}">`;
       if (channel.n) xml += `<display-name>${safeEscapeXml(channel.n)}</display-name>`;
@@ -155,8 +167,7 @@ function buildEpgFromJson(epgData, tvgIds) {
       const desc = prog[5] || null;
 
       const channelId = stringPool[channelIdx];
-
-      if (!channelId || !tvgIds.has(channelId)) {
+      if (!channelId || !tvgIds.has(channelId.trim().toLowerCase())) {
         stats.filtered++;
         continue;
       }
@@ -169,7 +180,7 @@ function buildEpgFromJson(epgData, tvgIds) {
         }
       }
 
-      const progKey = `${channelId}_${start}_${stop}`;
+      const progKey = `${channelId.toLowerCase()}_${start}_${stop}`;
       if (seenProgrammes.has(progKey)) continue;
       seenProgrammes.add(progKey);
 
@@ -188,7 +199,7 @@ function buildEpgFromJson(epgData, tvgIds) {
 
   console.log(`Stats: ${stats.channels} channels, ${stats.programmes} programmes, ${stats.filtered} filtered`);
 
-  return output.join('\n');
+  return { xml: output.join('\n'), stats };
 }
 
 function parseXmltvTime(timeStr) {
