@@ -15,6 +15,24 @@ const CONFIG = {
   daysFuture: 1
 };
 
+// Equivalent regional country groups so e.g. ".qa" matches ".ae"/".sa"/".eg", ".uk" matches ".ie", etc.
+const REGION_GROUPS = {
+  // Middle East / MENA (beIN, MBC, Rotana, OSN, Alkass)
+  qa: 'mena', ae: 'mena', sa: 'mena', eg: 'mena', kw: 'mena', bh: 'mena', om: 'mena', jo: 'mena', lb: 'mena', iq: 'mena',
+  // UK & Ireland
+  uk: 'uk_ie', gb: 'uk_ie', ie: 'uk_ie',
+  // US & Canada
+  us: 'na', ca: 'na',
+  // DACH
+  de: 'dach', at: 'dach', ch: 'dach',
+  // Iberia
+  pt: 'iberia', es: 'iberia',
+  // Nordics
+  se: 'nordic', no: 'nordic', dk: 'nordic', fi: 'nordic',
+  // Benelux
+  nl: 'benelux', be: 'benelux', lu: 'benelux'
+};
+
 module.exports = async (req, res) => {
   try {
     const playlistUrl = req.query.playlist;
@@ -53,6 +71,8 @@ module.exports = async (req, res) => {
       });
     }
 
+    // IMPORTANT: Because uncompressed XML > 4.5 MB exceeds Vercel's payload limit and gets dropped,
+    // we serve Gzip when > 4.2 MB (and IPTVnator natively supports .gz EPG URLs).
     if (req.query.gz !== '1' && xmlBuffer.length < 4.2 * 1024 * 1024) {
       res.setHeader('Content-Type', 'text/xml; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="epg.xml"');
@@ -78,13 +98,18 @@ function normalizeCountry(code) {
   return c;
 }
 
+function getRegionGroup(country) {
+  if (!country) return '';
+  return REGION_GROUPS[country] || country;
+}
+
 function cleanNameStr(str) {
   if (!str) return '';
   return str
     .toLowerCase()
     .replace(/^(\[[^\]]+\]|\([^)]+\)|[a-z]{2,3}\s*[:|-])\s*/i, '')
     .replace(/&/g, 'and')
-    .replace(/\b(hd|sd|fhd|uhd|4k|8k|hevc|h265|h264|raw|backup|alt|vip)\b/gi, '')
+    .replace(/\b(hd|sd|fhd|uhd|4k|8k|hevc|h265|h264|raw|backup|alt|vip|tv|channel|global)\b/gi, '')
     .replace(/[^a-z0-9]/g, '');
 }
 
@@ -126,6 +151,7 @@ async function parseM3uPlaylist(url) {
       rawId,
       idName: parsedId.name,
       country: parsedId.country,
+      region: getRegionGroup(parsedId.country),
       displayName: cleanDisplay
     });
   }
@@ -155,15 +181,17 @@ async function downloadAndParseJson(url) {
 }
 
 function buildEpgFromJson(epgData, m3uChannels) {
-  const byExactKey = new Map();
-  const byDisplayKey = new Map();
-  const byNameOnly = new Map();
+  const byExactKey = new Map();       // "beinsports1|ae" -> ch
+  const byDisplayKey = new Map();     // "beinsports1|ae" (from ch.n) -> ch
+  const byRegionKey = new Map();      // "beinsports1|mena" -> ch
+  const byNameOnly = new Map();       // "beinsports1" -> [ch, ...]
 
   if (epgData.c && Array.isArray(epgData.c)) {
     for (const ch of epgData.c) {
       if (!ch.i) continue;
       const { name, country } = parseChannelId(ch.i);
       const cleanDisp = cleanNameStr(ch.n);
+      const region = getRegionGroup(country);
 
       if (name && country) {
         const key = `${name}|${country}`;
@@ -175,9 +203,23 @@ function buildEpgFromJson(epgData, m3uChannels) {
         if (!byDisplayKey.has(dKey)) byDisplayKey.set(dKey, ch);
       }
 
+      if (name && region) {
+        const rKey = `${name}|${region}`;
+        if (!byRegionKey.has(rKey)) byRegionKey.set(rKey, ch);
+      }
+
+      if (cleanDisp && region) {
+        const drKey = `${cleanDisp}|${region}`;
+        if (!byRegionKey.has(drKey)) byRegionKey.set(drKey, ch);
+      }
+
       if (name) {
         if (!byNameOnly.has(name)) byNameOnly.set(name, []);
         byNameOnly.get(name).push(ch);
+      }
+      if (cleanDisp && cleanDisp !== name) {
+        if (!byNameOnly.has(cleanDisp)) byNameOnly.set(cleanDisp, []);
+        byNameOnly.get(cleanDisp).push(ch);
       }
     }
   }
@@ -185,27 +227,48 @@ function buildEpgFromJson(epgData, m3uChannels) {
   const epgIdToM3uIds = new Map();
   const matchedEpgChannels = new Map();
   const unmatchedSamples = [];
-  let matchBreakdown = { tier1_id: 0, tier2_display: 0, tier3_crossRegion: 0, unmatched: 0 };
+  let matchBreakdown = {
+    tier1_exactId: 0,
+    tier2_displayCountry: 0,
+    tier3_regionalGroup: 0,
+    tier4_globalName: 0,
+    unmatched: 0
+  };
 
   for (const m3u of m3uChannels) {
     let matched = null;
 
+    // Tier 1: Exact normalized ID + Country
     if (m3u.idName && m3u.country) {
       matched = byExactKey.get(`${m3u.idName}|${m3u.country}`);
-      if (matched) matchBreakdown.tier1_id++;
+      if (matched) matchBreakdown.tier1_exactId++;
     }
 
+    // Tier 2: Display Name + Country
     if (!matched && m3u.displayName && m3u.country) {
       matched = byDisplayKey.get(`${m3u.displayName}|${m3u.country}`) ||
                 byExactKey.get(`${m3u.displayName}|${m3u.country}`);
-      if (matched) matchBreakdown.tier2_display++;
+      if (matched) matchBreakdown.tier2_displayCountry++;
     }
 
-    if (!matched && m3u.idName) {
-      const candidates = byNameOnly.get(m3u.idName);
-      if (candidates && candidates.length > 0 && candidates.length <= 2) {
+    // Tier 3: Regional Group match (e.g., .qa <-> .ae/.sa, .uk <-> .ie, .us <-> .ca)
+    if (!matched && m3u.region) {
+      if (m3u.idName) {
+        matched = byRegionKey.get(`${m3u.idName}|${m3u.region}`);
+      }
+      if (!matched && m3u.displayName) {
+        matched = byRegionKey.get(`${m3u.displayName}|${m3u.region}`);
+      }
+      if (matched) matchBreakdown.tier3_regionalGroup++;
+    }
+
+    // Tier 4: Global Name-only fallback (picks best match among up to 5 candidates)
+    if (!matched) {
+      const candidates = (m3u.idName && byNameOnly.get(m3u.idName)) ||
+                         (m3u.displayName && byNameOnly.get(m3u.displayName));
+      if (candidates && candidates.length > 0 && candidates.length <= 5) {
         matched = candidates[0];
-        matchBreakdown.tier3_crossRegion++;
+        matchBreakdown.tier4_globalName++;
       }
     }
 
