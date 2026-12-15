@@ -15,21 +15,13 @@ const CONFIG = {
   daysFuture: 1
 };
 
-// Equivalent regional country groups so e.g. ".qa" matches ".ae"/".sa"/".eg", ".uk" matches ".ie", etc.
 const REGION_GROUPS = {
-  // Middle East / MENA (beIN, MBC, Rotana, OSN, Alkass)
   qa: 'mena', ae: 'mena', sa: 'mena', eg: 'mena', kw: 'mena', bh: 'mena', om: 'mena', jo: 'mena', lb: 'mena', iq: 'mena',
-  // UK & Ireland
   uk: 'uk_ie', gb: 'uk_ie', ie: 'uk_ie',
-  // US & Canada
   us: 'na', ca: 'na',
-  // DACH
   de: 'dach', at: 'dach', ch: 'dach',
-  // Iberia
   pt: 'iberia', es: 'iberia',
-  // Nordics
   se: 'nordic', no: 'nordic', dk: 'nordic', fi: 'nordic',
-  // Benelux
   nl: 'benelux', be: 'benelux', lu: 'benelux'
 };
 
@@ -44,11 +36,12 @@ module.exports = async (req, res) => {
       });
     }
 
-    const m3uChannels = await parseM3uPlaylist(playlistUrl);
+    const { channels: m3uChannels, playlistStats } = await parseM3uPlaylist(playlistUrl);
     if (m3uChannels.length === 0) {
       return res.status(400).json({
-        error: 'No channels with tvg-id found in playlist (or playlist returned empty)',
-        playlistUrl
+        error: 'No channels found in playlist (or playlist returned empty)',
+        playlistUrl,
+        playlistStats
       });
     }
 
@@ -57,7 +50,7 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-    const { xml: epgXml, stats, unmatchedSamples } = buildEpgFromJson(epgData, m3uChannels);
+    const { xml: epgXml, stats, unmatchedSamples } = buildEpgFromJson(epgData, m3uChannels, playlistStats);
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
@@ -65,14 +58,11 @@ module.exports = async (req, res) => {
       return res.status(200).json({
         stats,
         uncompressedMb,
-        totalM3uWithId: m3uChannels.length,
         sampleUnmatchedM3u: unmatchedSamples,
         xmlPreview: epgXml.slice(0, 1500)
       });
     }
 
-    // IMPORTANT: Because uncompressed XML > 4.5 MB exceeds Vercel's payload limit and gets dropped,
-    // we serve Gzip when > 4.2 MB (and IPTVnator natively supports .gz EPG URLs).
     if (req.query.gz !== '1' && xmlBuffer.length < 4.2 * 1024 * 1024) {
       res.setHeader('Content-Type', 'text/xml; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="epg.xml"');
@@ -113,6 +103,16 @@ function cleanNameStr(str) {
     .replace(/[^a-z0-9]/g, '');
 }
 
+function detectCountryFromPrefix(rawDisplay) {
+  if (!rawDisplay) return '';
+  const m = rawDisplay.match(/^(?:\[|\()?([a-z]{2,3})(?:\]|\)|\s*[:|-])/i);
+  if (!m) return '';
+  const code = m[1].toLowerCase();
+  const ignore = new Set(['vip', 'fhd', 'uhd', 'raw', 'alt', 'new', 'hot', 'top', 'ppv', 'vod', 'liv']);
+  if (ignore.has(code)) return '';
+  return normalizeCountry(code);
+}
+
 function parseChannelId(id) {
   if (!id) return { name: '', country: '' };
   const clean = id.trim().toLowerCase().split('@')[0];
@@ -131,32 +131,56 @@ async function parseM3uPlaylist(url) {
   const content = await fetchUrl(url);
   const lines = content.split(/\r?\n/);
   const channels = [];
-  const seenIds = new Set();
+  const seenKeys = new Set();
+
+  const playlistStats = {
+    totalExtinfLines: 0,
+    withTvgId: 0,
+    withoutOrEmptyTvgId: 0,
+    uniqueChannelsQueued: 0
+  };
 
   for (const line of lines) {
     if (!line.startsWith('#EXTINF')) continue;
+    playlistStats.totalExtinfLines++;
 
-    const idMatch = line.match(/tvg-id="([^"]+)"/i);
+    const idMatch = line.match(/tvg-id="([^"]*)"/i);
     const rawId = idMatch && idMatch[1] ? idMatch[1].trim() : '';
-    if (!rawId || seenIds.has(rawId)) continue;
-    seenIds.add(rawId);
 
     const commaIdx = line.lastIndexOf(',');
     const rawDisplay = commaIdx !== -1 ? line.slice(commaIdx + 1).trim() : '';
-
-    const parsedId = parseChannelId(rawId);
     const cleanDisplay = cleanNameStr(rawDisplay);
 
+    if (rawId) {
+      playlistStats.withTvgId++;
+    } else {
+      playlistStats.withoutOrEmptyTvgId++;
+    }
+
+    // Use rawId if present, otherwise fall back to rawDisplay so channels without tvg-id still get matched!
+    const effectiveId = rawId || rawDisplay;
+    if (!effectiveId) continue;
+
+    const dedupeKey = `${rawId.toLowerCase()}|${cleanDisplay}`;
+    if (seenKeys.has(dedupeKey)) continue;
+    seenKeys.add(dedupeKey);
+
+    const parsedId = rawId ? parseChannelId(rawId) : { name: '', country: '' };
+    const country = parsedId.country || detectCountryFromPrefix(rawDisplay);
+
     channels.push({
-      rawId,
+      rawId: effectiveId,
+      hasExplicitId: Boolean(rawId),
       idName: parsedId.name,
-      country: parsedId.country,
-      region: getRegionGroup(parsedId.country),
-      displayName: cleanDisplay
+      country,
+      region: getRegionGroup(country),
+      displayName: cleanDisplay,
+      rawDisplay
     });
   }
 
-  return channels;
+  playlistStats.uniqueChannelsQueued = channels.length;
+  return { channels, playlistStats };
 }
 
 async function downloadAndParseJson(url) {
@@ -180,11 +204,11 @@ async function downloadAndParseJson(url) {
   return JSON.parse(jsonBuffer.toString('utf-8'));
 }
 
-function buildEpgFromJson(epgData, m3uChannels) {
-  const byExactKey = new Map();       // "beinsports1|ae" -> ch
-  const byDisplayKey = new Map();     // "beinsports1|ae" (from ch.n) -> ch
-  const byRegionKey = new Map();      // "beinsports1|mena" -> ch
-  const byNameOnly = new Map();       // "beinsports1" -> [ch, ...]
+function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
+  const byExactKey = new Map();
+  const byDisplayKey = new Map();
+  const byRegionKey = new Map();
+  const byNameOnly = new Map();
 
   if (epgData.c && Array.isArray(epgData.c)) {
     for (const ch of epgData.c) {
@@ -238,20 +262,17 @@ function buildEpgFromJson(epgData, m3uChannels) {
   for (const m3u of m3uChannels) {
     let matched = null;
 
-    // Tier 1: Exact normalized ID + Country
     if (m3u.idName && m3u.country) {
       matched = byExactKey.get(`${m3u.idName}|${m3u.country}`);
       if (matched) matchBreakdown.tier1_exactId++;
     }
 
-    // Tier 2: Display Name + Country
     if (!matched && m3u.displayName && m3u.country) {
       matched = byDisplayKey.get(`${m3u.displayName}|${m3u.country}`) ||
                 byExactKey.get(`${m3u.displayName}|${m3u.country}`);
       if (matched) matchBreakdown.tier2_displayCountry++;
     }
 
-    // Tier 3: Regional Group match (e.g., .qa <-> .ae/.sa, .uk <-> .ie, .us <-> .ca)
     if (!matched && m3u.region) {
       if (m3u.idName) {
         matched = byRegionKey.get(`${m3u.idName}|${m3u.region}`);
@@ -262,11 +283,10 @@ function buildEpgFromJson(epgData, m3uChannels) {
       if (matched) matchBreakdown.tier3_regionalGroup++;
     }
 
-    // Tier 4: Global Name-only fallback (picks best match among up to 5 candidates)
     if (!matched) {
       const candidates = (m3u.idName && byNameOnly.get(m3u.idName)) ||
                          (m3u.displayName && byNameOnly.get(m3u.displayName));
-      if (candidates && candidates.length > 0 && candidates.length <= 5) {
+      if (candidates && candidates.length > 0 && candidates.length <= 15) {
         matched = candidates[0];
         matchBreakdown.tier4_globalName++;
       }
@@ -281,7 +301,10 @@ function buildEpgFromJson(epgData, m3uChannels) {
     } else {
       matchBreakdown.unmatched++;
       if (unmatchedSamples.length < 25) {
-        unmatchedSamples.push({ tvgId: m3u.rawId, display: m3u.displayName });
+        unmatchedSamples.push({
+          tvgId: m3u.hasExplicitId ? m3u.rawId : '(empty)',
+          rawDisplay: m3u.rawDisplay
+        });
       }
     }
   }
@@ -294,7 +317,9 @@ function buildEpgFromJson(epgData, m3uChannels) {
   const seenProgrammes = new Set();
 
   let stats = {
-    channels: 0,
+    playlistStats,
+    epgJsonTotalChannels: epgData.c ? epgData.c.length : 0,
+    matchedChannels: 0,
     programmes: 0,
     filtered: 0,
     matchBreakdown
@@ -313,7 +338,7 @@ function buildEpgFromJson(epgData, m3uChannels) {
       xml += `</channel>`;
 
       output.push(`  ${xml}`);
-      stats.channels++;
+      stats.matchedChannels++;
     }
   }
 
