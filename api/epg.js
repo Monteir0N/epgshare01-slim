@@ -15,6 +15,71 @@ const CONFIG = {
   daysFuture: 1
 };
 
+// Common IPTV prefix aliases -> ISO country code
+const PREFIX_ALIASES = {
+  af: 'za', // Africa / Sub-Saharan feeds often map to ZA or specific country suffix in title
+  ar: 'ae',
+  uk: 'uk',
+  gb: 'uk',
+  en: 'uk',
+  pt: 'pt',
+  es: 'es',
+  fr: 'fr',
+  de: 'de',
+  it: 'it',
+  nl: 'nl',
+  be: 'be',
+  br: 'br',
+  us: 'us',
+  ca: 'ca',
+  tr: 'tr',
+  pl: 'pl',
+  ro: 'ro',
+  gr: 'gr',
+  in: 'in',
+  au: 'au',
+  nz: 'nz',
+  za: 'za',
+  ng: 'ng',
+  ke: 'ke',
+  gh: 'gh',
+  et: 'et',
+  sn: 'sn',
+  ml: 'ml',
+  bj: 'bj',
+  rw: 'rw'
+};
+
+// Country name in title -> ISO code (e.g. "Touba Vision -Senegal" -> sn)
+const COUNTRY_WORDS = {
+  senegal: 'sn',
+  mali: 'ml',
+  ethiopia: 'et',
+  benin: 'bj',
+  rwanda: 'rw',
+  ghana: 'gh',
+  nigeria: 'ng',
+  kenya: 'ke',
+  uganda: 'ug',
+  tanzania: 'tz',
+  southafrica: 'za',
+  portugal: 'pt',
+  spain: 'es',
+  france: 'fr',
+  germany: 'de',
+  italy: 'it',
+  brazil: 'br',
+  brasil: 'br',
+  canada: 'ca',
+  australia: 'au',
+  india: 'in',
+  turkey: 'tr',
+  qatar: 'qa',
+  uae: 'ae',
+  saudi: 'sa',
+  egypt: 'eg'
+};
+
 const REGION_GROUPS = {
   qa: 'mena', ae: 'mena', sa: 'mena', eg: 'mena', kw: 'mena', bh: 'mena', om: 'mena', jo: 'mena', lb: 'mena', iq: 'mena',
   uk: 'uk_ie', gb: 'uk_ie', ie: 'uk_ie',
@@ -63,12 +128,14 @@ module.exports = async (req, res) => {
       });
     }
 
+    // Serve plain XML if under Vercel's 4.2 MB safe limit (unless &gz=1 is passed)
     if (req.query.gz !== '1' && xmlBuffer.length < 4.2 * 1024 * 1024) {
       res.setHeader('Content-Type', 'text/xml; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="epg.xml"');
       return res.status(200).send(xmlBuffer);
     }
 
+    // Gzipped XML for large playlists (supported natively by IPTVnator)
     const compressed = zlib.gzipSync(xmlBuffer);
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition', 'attachment; filename="epg.xml.gz"');
@@ -84,8 +151,7 @@ module.exports = async (req, res) => {
 function normalizeCountry(code) {
   if (!code) return '';
   const c = code.toLowerCase();
-  if (c === 'gb') return 'uk';
-  return c;
+  return PREFIX_ALIASES[c] || c;
 }
 
 function getRegionGroup(country) {
@@ -93,12 +159,31 @@ function getRegionGroup(country) {
   return REGION_GROUPS[country] || country;
 }
 
+function extractTrailingCountry(rawDisplay) {
+  if (!rawDisplay) return '';
+  // Matches "-Senegal", "- Mali", "(Ethiopia)", "[Brazil]" at the end
+  const m = rawDisplay.match(/(?:-|\[|\()\s*([a-zA-Z\s]{3,20})(?:\]|\))?\s*$/);
+  if (!m) return '';
+  const word = m[1].toLowerCase().replace(/[^a-z]/g, '');
+  return COUNTRY_WORDS[word] || '';
+}
+
 function cleanNameStr(str) {
   if (!str) return '';
-  return str
-    .toLowerCase()
-    .replace(/^(\[[^\]]+\]|\([^)]+\)|[a-z]{2,3}\s*[:|-])\s*/i, '')
+  let s = str.toLowerCase();
+
+  // Strip leading region/category prefixes like "PT: ", "AF:  ", "UK | ", "[ES] "
+  s = s.replace(/^(\[[^\]]+\]|\([^)]+\)|[a-z]{2,4}\s*[:|-])\s*/i, '');
+
+  // Strip trailing country tags like " -Senegal", " - Mali", " (Ethiopia)"
+  s = s.replace(/\s*(?:-|\[|\()\s*(senegal|mali|ethiopia|benin|rwanda|ghana|nigeria|kenya|uganda|tanzania|south\s*africa|portugal|spain|france|germany|italy|brazil|brasil|canada|australia|india|turkey|qatar|uae|saudi|egypt)\s*(?:\]|\))?\s*$/i, '');
+
+  return s
     .replace(/&/g, 'and')
+    // Normalize Eleven Sports -> DAZN (e.g., Eleven Sports 1 PT -> DAZN 1)
+    .replace(/\belevensports\b/gi, 'dazn')
+    .replace(/\beleven\b/gi, 'dazn')
+    // Strip quality / filler tags
     .replace(/\b(hd|sd|fhd|uhd|4k|8k|hevc|h265|h264|raw|backup|alt|vip|tv|channel|global)\b/gi, '')
     .replace(/[^a-z0-9]/g, '');
 }
@@ -157,7 +242,7 @@ async function parseM3uPlaylist(url) {
       playlistStats.withoutOrEmptyTvgId++;
     }
 
-    // Use rawId if present, otherwise fall back to rawDisplay so channels without tvg-id still get matched!
+    // Use rawId if present, otherwise use rawDisplay so IPTVnator matches the channel title
     const effectiveId = rawId || rawDisplay;
     if (!effectiveId) continue;
 
@@ -166,7 +251,9 @@ async function parseM3uPlaylist(url) {
     seenKeys.add(dedupeKey);
 
     const parsedId = rawId ? parseChannelId(rawId) : { name: '', country: '' };
-    const country = parsedId.country || detectCountryFromPrefix(rawDisplay);
+    const trailingCountry = extractTrailingCountry(rawDisplay);
+    const prefixCountry = detectCountryFromPrefix(rawDisplay);
+    const country = parsedId.country || trailingCountry || prefixCountry;
 
     channels.push({
       rawId: effectiveId,
@@ -262,17 +349,20 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
   for (const m3u of m3uChannels) {
     let matched = null;
 
+    // Tier 1: Exact normalized ID + Country (e.g., "DAZN1.pt" -> "dazn1|pt")
     if (m3u.idName && m3u.country) {
       matched = byExactKey.get(`${m3u.idName}|${m3u.country}`);
       if (matched) matchBreakdown.tier1_exactId++;
     }
 
+    // Tier 2: Display Name + Country (e.g., "PT: dazn 1" -> "dazn1|pt")
     if (!matched && m3u.displayName && m3u.country) {
       matched = byDisplayKey.get(`${m3u.displayName}|${m3u.country}`) ||
                 byExactKey.get(`${m3u.displayName}|${m3u.country}`);
       if (matched) matchBreakdown.tier2_displayCountry++;
     }
 
+    // Tier 3: Regional Group match
     if (!matched && m3u.region) {
       if (m3u.idName) {
         matched = byRegionKey.get(`${m3u.idName}|${m3u.region}`);
@@ -283,6 +373,7 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
       if (matched) matchBreakdown.tier3_regionalGroup++;
     }
 
+    // Tier 4: Global Name-only fallback (when unambiguous)
     if (!matched) {
       const candidates = (m3u.idName && byNameOnly.get(m3u.idName)) ||
                          (m3u.displayName && byNameOnly.get(m3u.displayName));
@@ -303,7 +394,8 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
       if (unmatchedSamples.length < 25) {
         unmatchedSamples.push({
           tvgId: m3u.hasExplicitId ? m3u.rawId : '(empty)',
-          rawDisplay: m3u.rawDisplay
+          rawDisplay: m3u.rawDisplay,
+          parsedKey: `${m3u.displayName || m3u.idName}|${m3u.country}`
         });
       }
     }
@@ -338,7 +430,7 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
       xml += `</channel>`;
 
       output.push(`  ${xml}`);
-      stats.matchedChannels++;
+      stats.channels++;
     }
   }
 
