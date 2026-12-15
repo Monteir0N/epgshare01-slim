@@ -115,7 +115,8 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-    const { xml: epgXml, stats, unmatchedSamples } = buildEpgFromJson(epgData, m3uChannels, playlistStats);
+        const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = buildEpgFromJson(epgData, m3uChannels, playlistStats);
+
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
@@ -519,7 +520,7 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
 
   output.push('</tv>');
 
-  return { xml: output.join('\n'), stats, unmatchedSamples };
+  return { xml: output.join('\n'), stats, unmatchedSamples, epgIdToM3uIds };
 }
 
 function formatXmltvTime(timeVal) {
