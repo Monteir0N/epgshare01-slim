@@ -129,6 +129,7 @@ module.exports = async (req, res) => {
           }
         }
       }
+    }
 
       const unmatchedPt = unmatchedSamples
         .filter(u => u.rawDisplay.toLowerCase().includes(f) || u.tvgId.toLowerCase().includes(f))
@@ -601,4 +602,3 @@ async function fetchUrl(url) {
 
   return await response.text();
 }
-
