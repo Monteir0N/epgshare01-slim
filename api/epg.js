@@ -119,14 +119,25 @@ module.exports = async (req, res) => {
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
-    if (req.query.debug === '1') {
+        if (req.query.debug === '1') {
+      const f = (req.query.filter || '').toLowerCase();
+      const ptEpgChannels = (epgData.c || [])
+        .filter(c => c.i && (c.i.toLowerCase().endsWith('.pt') || (f && c.i.toLowerCase().includes(f))))
+        .slice(0, 40)
+        .map(c => ({ id: c.i, name: c.n }));
+
+      const filteredUnmatched = unmatchedSamples.filter(u =>
+        !f || u.rawDisplay.toLowerCase().includes(f) || u.tvgId.toLowerCase().includes(f)
+      );
+
       return res.status(200).json({
         stats,
         uncompressedMb,
-        sampleUnmatchedM3u: unmatchedSamples,
-        xmlPreview: epgXml.slice(0, 1500)
+        ptEpgChannelsInJson: ptEpgChannels,
+        filteredUnmatchedM3u: filteredUnmatched
       });
     }
+
 
     // Serve plain XML if under Vercel's 4.2 MB safe limit (unless &gz=1 is passed)
     if (req.query.gz !== '1' && xmlBuffer.length < 4.2 * 1024 * 1024) {
@@ -242,7 +253,10 @@ async function parseM3uPlaylist(url) {
     }
 
     // Use rawId if present, otherwise use rawDisplay so IPTVnator matches the channel title
-    const effectiveId = rawId || rawDisplay;
+    const nameMatch = line.match(/tvg-name="([^"]*)"/i);
+    const tvgName = nameMatch && nameMatch.at(1) ? nameMatch.at(1).trim() : '';
+    const effectiveId = rawId || tvgName || rawDisplay;
+    
     if (!effectiveId) continue;
 
     const dedupeKey = `${rawId.toLowerCase()}|${cleanDisplay}`;
