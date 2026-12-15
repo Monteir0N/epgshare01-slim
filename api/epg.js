@@ -186,7 +186,7 @@ function extractTrailingCountry(rawDisplay) {
 
 function cleanNameStr(str) {
   if (!str) return '';
-  let s = str.toLowerCase();
+    let s = str.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
   s = s.replace(/^(\[[^\]]+\]|\([^)]+\)|[a-z]{2,4}\s*[:|-])\s*/i, '');
   s = s.replace(/\s*[\(\[]\d+[\)\]]\s*$/g, '');
   s = s.replace(/\s*[\(\[][a-z]{2}[\)\]]\s*$/gi, '');
@@ -404,7 +404,7 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
       epgIdToM3uIds.get(matched.i).add(m3u.rawId);
     } else {
       matchBreakdown.unmatched++;
-      if (unmatchedSamples.length < 25) {
+      if (unmatchedSamples.length < 1000) {
         unmatchedSamples.push({
           tvgId: m3u.hasExplicitId ? m3u.rawId : '(empty)',
           rawDisplay: m3u.rawDisplay,
