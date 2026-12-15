@@ -119,7 +119,7 @@ module.exports = async (req, res) => {
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
-    if (req.query.debug === '1') {
+     if (req.query.debug === '1') {
       const f = (req.query.filter || 'pt:').toLowerCase();
       const matchedPt = [];
       for (const [epgId, m3uSet] of epgIdToM3uIds.entries()) {
@@ -129,7 +129,6 @@ module.exports = async (req, res) => {
           }
         }
       }
-    }
 
       const unmatchedPt = unmatchedSamples
         .filter(u => u.rawDisplay.toLowerCase().includes(f) || u.tvgId.toLowerCase().includes(f))
@@ -140,15 +139,6 @@ module.exports = async (req, res) => {
         uncompressedMb,
         matchedForFilter: matchedPt.slice(0, 40),
         unmatchedForFilter: unmatchedPt
-      });
-    }
-
-
-      return res.status(200).json({
-        stats,
-        uncompressedMb,
-        ptEpgChannelsInJson: ptEpgChannels,
-        filteredUnmatchedM3u: filteredUnmatched
       });
     }
 
