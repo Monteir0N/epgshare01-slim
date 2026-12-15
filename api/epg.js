@@ -119,16 +119,29 @@ module.exports = async (req, res) => {
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
 
-        if (req.query.debug === '1') {
-      const f = (req.query.filter || '').toLowerCase();
-      const ptEpgChannels = (epgData.c || [])
-        .filter(c => c.i && (c.i.toLowerCase().endsWith('.pt') || (f && c.i.toLowerCase().includes(f))))
-        .slice(0, 40)
-        .map(c => ({ id: c.i, name: c.n }));
+    if (req.query.debug === '1') {
+      const f = (req.query.filter || 'pt:').toLowerCase();
+      const matchedPt = [];
+      for (const [epgId, m3uSet] of epgIdToM3uIds.entries()) {
+        for (const m3uId of m3uSet) {
+          if (m3uId.toLowerCase().includes(f)) {
+            matchedPt.push({ m3uId, matchedEpgId: epgId });
+          }
+        }
+      }
 
-      const filteredUnmatched = unmatchedSamples.filter(u =>
-        !f || u.rawDisplay.toLowerCase().includes(f) || u.tvgId.toLowerCase().includes(f)
-      );
+      const unmatchedPt = unmatchedSamples
+        .filter(u => u.rawDisplay.toLowerCase().includes(f) || u.tvgId.toLowerCase().includes(f))
+        .slice(0, 40);
+
+      return res.status(200).json({
+        stats,
+        uncompressedMb,
+        matchedForFilter: matchedPt.slice(0, 40),
+        unmatchedForFilter: unmatchedPt
+      });
+    }
+
 
       return res.status(200).json({
         stats,
@@ -588,3 +601,4 @@ async function fetchUrl(url) {
 
   return await response.text();
 }
+
