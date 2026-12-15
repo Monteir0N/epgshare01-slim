@@ -82,11 +82,8 @@ function cleanNameStr(str) {
   if (!str) return '';
   return str
     .toLowerCase()
-    // Remove common IPTV prefixes like "PT: ", "UK | ", "[ES] ", "(FR) "
     .replace(/^(\[[^\]]+\]|\([^)]+\)|[a-z]{2,3}\s*[:|-])\s*/i, '')
-    // Replace '&' with 'and'
     .replace(/&/g, 'and')
-    // Remove quality / feed tags
     .replace(/\b(hd|sd|fhd|uhd|4k|8k|hevc|h265|h264|raw|backup|alt|vip)\b/gi, '')
     .replace(/[^a-z0-9]/g, '');
 }
@@ -158,10 +155,9 @@ async function downloadAndParseJson(url) {
 }
 
 function buildEpgFromJson(epgData, m3uChannels) {
-  // Index all EPG channels by multiple keys for fast multi-tier lookup
-  const byExactKey = new Map();     // "rtp1|pt" -> epgChannel
-  const byDisplayKey = new Map();   // "rtp1|pt" (using channel.n) -> epgChannel
-  const byNameOnly = new Map();     // "eurosport1" -> [epgChannels]
+  const byExactKey = new Map();
+  const byDisplayKey = new Map();
+  const byNameOnly = new Map();
 
   if (epgData.c && Array.isArray(epgData.c)) {
     for (const ch of epgData.c) {
@@ -186,30 +182,25 @@ function buildEpgFromJson(epgData, m3uChannels) {
     }
   }
 
-  // Match each M3U channel to an EPG channel
-  // epgIdToM3uIds: Map<epgChannelId, Set<m3uRawId>>
   const epgIdToM3uIds = new Map();
-  const matchedEpgChannels = new Map(); // epgChannelId -> epgChannel object
+  const matchedEpgChannels = new Map();
   const unmatchedSamples = [];
   let matchBreakdown = { tier1_id: 0, tier2_display: 0, tier3_crossRegion: 0, unmatched: 0 };
 
   for (const m3u of m3uChannels) {
     let matched = null;
 
-    // Tier 1: Exact normalized ID + Country
     if (m3u.idName && m3u.country) {
       matched = byExactKey.get(`${m3u.idName}|${m3u.country}`);
       if (matched) matchBreakdown.tier1_id++;
     }
 
-    // Tier 2: Display Name + Country
     if (!matched && m3u.displayName && m3u.country) {
       matched = byDisplayKey.get(`${m3u.displayName}|${m3u.country}`) ||
                 byExactKey.get(`${m3u.displayName}|${m3u.country}`);
       if (matched) matchBreakdown.tier2_display++;
     }
 
-    // Tier 3: Name-only cross-region fallback (if unambiguous <= 2 regions)
     if (!matched && m3u.idName) {
       const candidates = byNameOnly.get(m3u.idName);
       if (candidates && candidates.length > 0 && candidates.length <= 2) {
@@ -321,74 +312,86 @@ function buildEpgFromJson(epgData, m3uChannels) {
         xml += `<title>${title}</title>`;
         if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
         if (desc) xml += `<desc>${desc}</desc>`;
-xml += </programme>;
-output.push(  ${xml});
-stats.programmes++;
+        xml += `</programme>`;
+
+        output.push(`  ${xml}`);
+        stats.programmes++;
+      }
+    }
+  }
+
+  output.push('</tv>');
+
+  return { xml: output.join('\n'), stats, unmatchedSamples };
 }
-}
-}
-output.push('');
-return { xml: output.join('\n'), stats, unmatchedSamples };
-}
+
 function formatXmltvTime(timeVal) {
-if (!timeVal) return null;
-const str = timeVal.toString().trim();
-const match = str.match(/^(\d{14})(?:\s*([+-]\d{4}))?/);
-if (!match) return null;
-return ${match[1]} ${match[2] || '+0000'};
+  if (!timeVal) return null;
+  const str = timeVal.toString().trim();
+  const match = str.match(/^(\d{14})(?:\s*([+-]\d{4}))?/);
+  if (!match) return null;
+  const offset = match[2] || '+0000';
+  return `${match[1]} ${offset}`;
 }
+
 function parseXmltvTime(timeStr) {
-if (!timeStr) return null;
-try {
-const datePart = timeStr.substring(0, 14);
-return new Date(
-Date.UTC(
-parseInt(datePart.substring(0, 4)),
-parseInt(datePart.substring(4, 6)) - 1,
-parseInt(datePart.substring(6, 8)),
-parseInt(datePart.substring(8, 10)),
-parseInt(datePart.substring(10, 12)),
-parseInt(datePart.substring(12, 14))
-)
-);
-} catch {
-return null;
+  if (!timeStr) return null;
+  try {
+    const datePart = timeStr.substring(0, 14);
+    return new Date(
+      Date.UTC(
+        parseInt(datePart.substring(0, 4)),
+        parseInt(datePart.substring(4, 6)) - 1,
+        parseInt(datePart.substring(6, 8)),
+        parseInt(datePart.substring(8, 10)),
+        parseInt(datePart.substring(10, 12)),
+        parseInt(datePart.substring(12, 14))
+      )
+    );
+  } catch {
+    return null;
+  }
 }
-}
-function stripInvalidXmlChars(str) {
-return str.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]|\uD800-\uDBFF|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
-}
+
 function escapeXml(str) {
-if (!str) return '';
-return stripInvalidXmlChars(str.toString())
-.replace(/&/g, '&')
-.replace(/</g, '<')
-.replace(/>/g, '>')
-.replace(/"/g, '"')
-.replace(/'/g, ''');
+  if (!str) return '';
+  return str
+    .toString()
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
 }
+
 function unescapeXml(str) {
-if (!str) return '';
-return str.toString()
-.replace(/&/g, '&')
-.replace(/</g, '<')
-.replace(/>/g, '>')
-.replace(/"/g, '"')
-.replace(/'/g, "'");
+  if (!str) return '';
+  return str
+    .toString()
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
 }
+
 function safeEscapeXml(str) {
-if (!str) return '';
-return escapeXml(unescapeXml(str));
+  if (!str) return '';
+  return escapeXml(unescapeXml(str));
 }
+
 async function fetchUrl(url) {
-const response = await fetch(url, {
-headers: {
-'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
-},
-redirect: 'follow'
-});
-if (!response.ok) {
-throw new Error(Failed to fetch playlist: HTTP ${response.status});
-}
-return await response.text();
+  const response = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
+    },
+    redirect: 'follow'
+  });
+
+  if (!response.ok) {
+    throw new Error(`Failed to fetch playlist: HTTP ${response.status}`);
+  }
+
+  return await response.text();
 }
