@@ -74,3 +74,10 @@ Your endpoint will be:
 ## 📅 Auto-Updated Daily
 
 This builder uses the latest EPG data from **[EPGShare01](https://epgshare01.online/)**, refreshed twice daily.
+
+How it stays fresh:
+
+- A scheduled GitHub Action (`.github/workflows/update-epg.yml`) runs `epgshare01-to-json.py`, which keeps only a rolling window (yesterday → +3 days) of programmes.
+- The result is force-pushed as a single commit to the `data` branch (`epg.json.gz`), and `api/epg.js` reads it from there. The `data` branch does not trigger Vercel deployments.
+- If the source feed is stale or empty, the run fails and the previous data stays live.
+- If you fork this repo, GitHub disables scheduled workflows by default: open the **Actions** tab, enable workflows, then run **Update EPG data** once manually to create the `data` branch.

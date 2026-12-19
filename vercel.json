@@ -1,5 +1,10 @@
 {
   "version": 2,
+  "git": {
+    "deploymentEnabled": {
+      "data": false
+    }
+  },
   "functions": {
     "api/epg.js": {
       "maxDuration": 300
