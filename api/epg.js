@@ -13,7 +13,7 @@ const CONFIG = {
     'heads',
     'data'
   ].join('/'),
-  shardConcurrency: 6,
+  shardConcurrency: 3,
   daysPast: 0,
   daysFuture: 1
 };
@@ -29,25 +29,23 @@ function shardKey(channelId) {
   return suffix || 'misc';
 }
 
-// Downloads only the shards that contain the matched channels and returns their programmes.
-async function loadProgrammes(epgIds) {
+// Downloads only the shards that contain the matched channels and hands each one to
+// onShard(programmes) as soon as it arrives. Shards are processed one at a time and then
+// dropped, so memory stays at "one shard" instead of "every matched shard" - this matters
+// for very large playlists that match channels from many countries.
+async function forEachShard(epgIds, onShard) {
   const keys = [...new Set(epgIds.map(shardKey))];
-  const programmes = [];
   let next = 0;
 
   async function worker() {
     while (next < keys.length) {
       const key = keys[next++];
       const shard = await downloadAndParseJson(`${CONFIG.dataBaseUrl}/shards/${key}.json.gz`, { optional: true });
-      if (shard && Array.isArray(shard.p)) {
-        // Loop instead of push(...spread): shards can hold hundreds of thousands of entries.
-        for (const prog of shard.p) programmes.push(prog);
-      }
+      if (shard && Array.isArray(shard.p)) onShard(shard.p);
     }
   }
 
   await Promise.all(Array.from({ length: Math.min(CONFIG.shardConcurrency, keys.length) }, worker));
-  return programmes;
 }
 
 // Common IPTV prefix aliases -> ISO country code
@@ -150,7 +148,7 @@ module.exports = async (req, res) => {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-    const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = await buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgrammes);
+    const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = await buildEpgFromJson(epgData, m3uChannels, playlistStats, forEachShard);
 
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
@@ -347,7 +345,7 @@ async function downloadAndParseJson(url, { optional = false } = {}) {
   return JSON.parse(jsonBuffer.toString('utf-8'));
 }
 
-async function buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgrammes) {
+async function buildEpgFromJson(epgData, m3uChannels, playlistStats, forEachShard) {
   const byExactKey = new Map();
   const byDisplayKey = new Map();
   const byRegionKey = new Map();
@@ -490,9 +488,6 @@ async function buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgram
     }
   }
 
-  // Only now that we know which channels matched do we download their programmes.
-  const programmes = await loadProgrammes([...epgIdToM3uIds.keys()]);
-
   const stringPool = epgData.sp || [];
   const poolMatchCache = new Array(stringPool.length);
   for (let i = 0; i < stringPool.length; i++) {
@@ -504,58 +499,66 @@ async function buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgram
   const pastCutoff = CONFIG.daysPast >= 0 ? now - (CONFIG.daysPast * 24 * 60 * 60 * 1000) : null;
   const futureCutoff = CONFIG.daysFuture > 0 ? now + (CONFIG.daysFuture * 24 * 60 * 60 * 1000) : null;
 
-  for (const prog of programmes) {
-    const channelIdx = prog[0];
-    const matchedM3uIds = poolMatchCache[channelIdx];
+  // Called once per downloaded shard; only matched channels' programmes are turned into XML.
+  const processProgrammes = (programmes) => {
+    const lines = [];
+    for (const prog of programmes) {
+      const channelIdx = prog[0];
+      const matchedM3uIds = poolMatchCache[channelIdx];
 
-    if (!matchedM3uIds) {
-      stats.filtered++;
-      continue;
-    }
-
-    const startFormatted = formatXmltvTime(prog[1]);
-    const stopFormatted = formatXmltvTime(prog[2]);
-
-    if (!startFormatted || !stopFormatted) {
-      stats.filtered++;
-      continue;
-    }
-
-    if (pastCutoff !== null) {
-      const stopDate = parseXmltvTime(stopFormatted);
-      if (stopDate && stopDate.getTime() < pastCutoff) {
+      if (!matchedM3uIds) {
         stats.filtered++;
         continue;
       }
-    }
 
-    if (futureCutoff !== null) {
-      const startDate = parseXmltvTime(startFormatted);
-      if (startDate && startDate.getTime() > futureCutoff) {
+      const startFormatted = formatXmltvTime(prog[1]);
+      const stopFormatted = formatXmltvTime(prog[2]);
+
+      if (!startFormatted || !stopFormatted) {
         stats.filtered++;
         continue;
       }
+
+      if (pastCutoff !== null) {
+        const stopDate = parseXmltvTime(stopFormatted);
+        if (stopDate && stopDate.getTime() < pastCutoff) {
+          stats.filtered++;
+          continue;
+        }
+      }
+
+      if (futureCutoff !== null) {
+        const startDate = parseXmltvTime(startFormatted);
+        if (startDate && startDate.getTime() > futureCutoff) {
+          stats.filtered++;
+          continue;
+        }
+      }
+
+      const title = safeEscapeXml(prog[3] || 'No Title');
+      const subtitle = prog[4] ? safeEscapeXml(prog[4]) : null;
+      const desc = prog[5] ? safeEscapeXml(prog[5]) : null;
+
+      for (const m3uId of matchedM3uIds) {
+        const progKey = `${m3uId}_${startFormatted}_${stopFormatted}`;
+        if (seenProgrammes.has(progKey)) continue;
+        seenProgrammes.add(progKey);
+
+        let xml = `<programme start="${startFormatted}" stop="${stopFormatted}" channel="${safeEscapeXml(m3uId)}">`;
+        xml += `<title>${title}</title>`;
+        if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
+        if (desc) xml += `<desc>${desc}</desc>`;
+        xml += `</programme>`;
+
+        lines.push(`  ${xml}`);
+        stats.programmes++;
+      }
     }
+    if (lines.length) output.push(lines.join('\n'));
+  };
 
-    const title = safeEscapeXml(prog[3] || 'No Title');
-    const subtitle = prog[4] ? safeEscapeXml(prog[4]) : null;
-    const desc = prog[5] ? safeEscapeXml(prog[5]) : null;
-
-    for (const m3uId of matchedM3uIds) {
-      const progKey = `${m3uId}_${startFormatted}_${stopFormatted}`;
-      if (seenProgrammes.has(progKey)) continue;
-      seenProgrammes.add(progKey);
-
-      let xml = `<programme start="${startFormatted}" stop="${stopFormatted}" channel="${safeEscapeXml(m3uId)}">`;
-      xml += `<title>${title}</title>`;
-      if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
-      if (desc) xml += `<desc>${desc}</desc>`;
-      xml += `</programme>`;
-
-      output.push(`  ${xml}`);
-      stats.programmes++;
-    }
-  }
+  // Only now that we know which channels matched do we download their programmes.
+  await forEachShard([...epgIdToM3uIds.keys()], processProgrammes);
 
   output.push('</tv>');
 
