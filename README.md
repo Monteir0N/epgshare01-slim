@@ -77,7 +77,9 @@ This builder uses the latest EPG data from **[EPGShare01](https://epgshare01.onl
 
 How it stays fresh:
 
-- A scheduled GitHub Action (`.github/workflows/update-epg.yml`) runs `epgshare01-to-json.py`, which keeps only a rolling window (yesterday → +3 days) of programmes.
-- The result is force-pushed as a single commit to the `data` branch (`epg.json.gz`), and `api/epg.js` reads it from there. The `data` branch does not trigger Vercel deployments.
+- A scheduled GitHub Action (`.github/workflows/update-epg.yml`) runs `epgshare01-to-json.py`, which keeps only a short rolling window (the last hour → +40 hours) of programmes and truncates long descriptions.
+- The result is split into a small channel index (`epg-index.json.gz`) and one programme file per country (`shards/<country>.json.gz`), and force-pushed as a single commit to the `data` branch. The `data` branch does not trigger Vercel deployments.
+- `api/epg.js` loads the index, matches your playlist, then downloads **only the country shards your channels matched**. The full dataset is far too big to load in a serverless function on every request.
+- If you change how shards are named, `shard_key()` in the Python script and `shardKey()` in `api/epg.js` must stay identical.
 - If the source feed is stale or empty, the run fails and the previous data stays live.
 - If you fork this repo, GitHub disables scheduled workflows by default: open the **Actions** tab, enable workflows, then run **Update EPG data** once manually to create the `data` branch.

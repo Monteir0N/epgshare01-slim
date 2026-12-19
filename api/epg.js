@@ -1,19 +1,52 @@
 const zlib = require('zlib');
 
 const CONFIG = {
-  jsonEpgUrl: [
+  // Built twice daily by .github/workflows/update-epg.yml and published to the "data" branch:
+  //   epg-index.json.gz       channel list + string pool (small, always loaded)
+  //   shards/<key>.json.gz    programmes, one file per country suffix (loaded on demand)
+  dataBaseUrl: [
     'https://github.com',
     'Monteir0N',
     'epgshare01-slim',
     'raw',
     'refs',
     'heads',
-    'data', // refreshed twice daily by .github/workflows/update-epg.yml
-    'epg.json.gz'
+    'data'
   ].join('/'),
+  shardConcurrency: 3,
   daysPast: 0,
   daysFuture: 1
 };
+
+// MUST stay identical to shard_key() in epgshare01-to-json.py.
+function shardKey(channelId) {
+  if (!channelId.includes('.')) return 'misc';
+  const suffix = channelId
+    .slice(channelId.lastIndexOf('.') + 1)
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .slice(0, 40);
+  return suffix || 'misc';
+}
+
+// Downloads only the shards that contain the matched channels and hands each one to
+// onShard(programmes) as soon as it arrives. Shards are processed one at a time and then
+// dropped, so memory stays at "one shard" instead of "every matched shard" - this matters
+// for very large playlists that match channels from many countries.
+async function forEachShard(epgIds, onShard) {
+  const keys = [...new Set(epgIds.map(shardKey))];
+  let next = 0;
+
+  async function worker() {
+    while (next < keys.length) {
+      const key = keys[next++];
+      const shard = await downloadAndParseJson(`${CONFIG.dataBaseUrl}/shards/${key}.json.gz`, { optional: true });
+      if (shard && Array.isArray(shard.p)) onShard(shard.p);
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(CONFIG.shardConcurrency, keys.length) }, worker));
+}
 
 // Common IPTV prefix aliases -> ISO country code
 const PREFIX_ALIASES = {
@@ -110,12 +143,12 @@ module.exports = async (req, res) => {
       });
     }
 
-    const epgData = await downloadAndParseJson(CONFIG.jsonEpgUrl);
+    const epgData = await downloadAndParseJson(`${CONFIG.dataBaseUrl}/epg-index.json.gz`);
     if (!epgData || !epgData.v) {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-        const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = buildEpgFromJson(epgData, m3uChannels, playlistStats);
+    const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = await buildEpgFromJson(epgData, m3uChannels, playlistStats, forEachShard);
 
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
@@ -288,13 +321,16 @@ async function parseM3uPlaylist(url) {
   return { channels, playlistStats };
 }
 
-async function downloadAndParseJson(url) {
+async function downloadAndParseJson(url, { optional = false } = {}) {
   const response = await fetch(url, {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
     },
     redirect: 'follow'
   });
+
+  // A missing shard just means "no programmes for that country"; a missing index is an error.
+  if (optional && response.status === 404) return null;
 
   if (!response.ok) {
     throw new Error(`Failed to download EPG: HTTP ${response.status}`);
@@ -309,7 +345,7 @@ async function downloadAndParseJson(url) {
   return JSON.parse(jsonBuffer.toString('utf-8'));
 }
 
-function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
+async function buildEpgFromJson(epgData, m3uChannels, playlistStats, forEachShard) {
   const byExactKey = new Map();
   const byDisplayKey = new Map();
   const byRegionKey = new Map();
@@ -463,8 +499,10 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
   const pastCutoff = CONFIG.daysPast >= 0 ? now - (CONFIG.daysPast * 24 * 60 * 60 * 1000) : null;
   const futureCutoff = CONFIG.daysFuture > 0 ? now + (CONFIG.daysFuture * 24 * 60 * 60 * 1000) : null;
 
-  if (epgData.p && Array.isArray(epgData.p)) {
-    for (const prog of epgData.p) {
+  // Called once per downloaded shard; only matched channels' programmes are turned into XML.
+  const processProgrammes = (programmes) => {
+    const lines = [];
+    for (const prog of programmes) {
       const channelIdx = prog[0];
       const matchedM3uIds = poolMatchCache[channelIdx];
 
@@ -512,11 +550,15 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
         if (desc) xml += `<desc>${desc}</desc>`;
         xml += `</programme>`;
 
-        output.push(`  ${xml}`);
+        lines.push(`  ${xml}`);
         stats.programmes++;
       }
     }
-  }
+    if (lines.length) output.push(lines.join('\n'));
+  };
+
+  // Only now that we know which channels matched do we download their programmes.
+  await forEachShard([...epgIdToM3uIds.keys()], processProgrammes);
 
   output.push('</tv>');
 
