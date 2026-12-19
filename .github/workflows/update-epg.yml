@@ -1,0 +1,50 @@
+name: Update EPG data
+
+on:
+  schedule:
+    # Twice a day (UTC), matching the README. Off the hour to avoid peak-time delays.
+    - cron: "17 3,15 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-epg
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      # Exits non-zero (and writes nothing) if the feed is stale or empty,
+      # so the publish step below is skipped and the previous data stays live.
+      - name: Build trimmed epg.json.gz
+        run: python epgshare01-to-json.py
+
+      # The file changes twice a day, so it lives on its own orphan branch that is
+      # force-pushed as a single commit. This keeps the main branch history small.
+      # api/epg.js reads it from the "data" branch.
+      - name: Publish to data branch
+        run: |
+          set -euo pipefail
+          ls -lh epg.json.gz
+          PUB="$(mktemp -d)"
+          cp epg.json.gz "$PUB/"
+          cd "$PUB"
+          git init -q -b data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add epg.json.gz
+          git commit -q -m "Update EPG data $(date -u '+%Y-%m-%d %H:%M') UTC"
+          git push --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data

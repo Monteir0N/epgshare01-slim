@@ -8,7 +8,7 @@ const CONFIG = {
     'raw',
     'refs',
     'heads',
-    'main',
+    'data', // refreshed twice daily by .github/workflows/update-epg.yml
     'epg.json.gz'
   ].join('/'),
   daysPast: 0,
