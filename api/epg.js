@@ -1,19 +1,54 @@
 const zlib = require('zlib');
 
 const CONFIG = {
-  jsonEpgUrl: [
+  // Built twice daily by .github/workflows/update-epg.yml and published to the "data" branch:
+  //   epg-index.json.gz       channel list + string pool (small, always loaded)
+  //   shards/<key>.json.gz    programmes, one file per country suffix (loaded on demand)
+  dataBaseUrl: [
     'https://github.com',
     'Monteir0N',
     'epgshare01-slim',
     'raw',
     'refs',
     'heads',
-    'data', // refreshed twice daily by .github/workflows/update-epg.yml
-    'epg.json.gz'
+    'data'
   ].join('/'),
+  shardConcurrency: 6,
   daysPast: 0,
   daysFuture: 1
 };
+
+// MUST stay identical to shard_key() in epgshare01-to-json.py.
+function shardKey(channelId) {
+  if (!channelId.includes('.')) return 'misc';
+  const suffix = channelId
+    .slice(channelId.lastIndexOf('.') + 1)
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .slice(0, 40);
+  return suffix || 'misc';
+}
+
+// Downloads only the shards that contain the matched channels and returns their programmes.
+async function loadProgrammes(epgIds) {
+  const keys = [...new Set(epgIds.map(shardKey))];
+  const programmes = [];
+  let next = 0;
+
+  async function worker() {
+    while (next < keys.length) {
+      const key = keys[next++];
+      const shard = await downloadAndParseJson(`${CONFIG.dataBaseUrl}/shards/${key}.json.gz`, { optional: true });
+      if (shard && Array.isArray(shard.p)) {
+        // Loop instead of push(...spread): shards can hold hundreds of thousands of entries.
+        for (const prog of shard.p) programmes.push(prog);
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(CONFIG.shardConcurrency, keys.length) }, worker));
+  return programmes;
+}
 
 // Common IPTV prefix aliases -> ISO country code
 const PREFIX_ALIASES = {
@@ -110,12 +145,12 @@ module.exports = async (req, res) => {
       });
     }
 
-    const epgData = await downloadAndParseJson(CONFIG.jsonEpgUrl);
+    const epgData = await downloadAndParseJson(`${CONFIG.dataBaseUrl}/epg-index.json.gz`);
     if (!epgData || !epgData.v) {
       return res.status(500).json({ error: 'Invalid EPG data format' });
     }
 
-        const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = buildEpgFromJson(epgData, m3uChannels, playlistStats);
+    const { xml: epgXml, stats, unmatchedSamples, epgIdToM3uIds } = await buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgrammes);
 
     const xmlBuffer = Buffer.from(epgXml, 'utf-8');
     const uncompressedMb = (xmlBuffer.length / 1024 / 1024).toFixed(2);
@@ -288,13 +323,16 @@ async function parseM3uPlaylist(url) {
   return { channels, playlistStats };
 }
 
-async function downloadAndParseJson(url) {
+async function downloadAndParseJson(url, { optional = false } = {}) {
   const response = await fetch(url, {
     headers: {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'
     },
     redirect: 'follow'
   });
+
+  // A missing shard just means "no programmes for that country"; a missing index is an error.
+  if (optional && response.status === 404) return null;
 
   if (!response.ok) {
     throw new Error(`Failed to download EPG: HTTP ${response.status}`);
@@ -309,7 +347,7 @@ async function downloadAndParseJson(url) {
   return JSON.parse(jsonBuffer.toString('utf-8'));
 }
 
-function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
+async function buildEpgFromJson(epgData, m3uChannels, playlistStats, loadProgrammes) {
   const byExactKey = new Map();
   const byDisplayKey = new Map();
   const byRegionKey = new Map();
@@ -452,6 +490,9 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
     }
   }
 
+  // Only now that we know which channels matched do we download their programmes.
+  const programmes = await loadProgrammes([...epgIdToM3uIds.keys()]);
+
   const stringPool = epgData.sp || [];
   const poolMatchCache = new Array(stringPool.length);
   for (let i = 0; i < stringPool.length; i++) {
@@ -463,58 +504,56 @@ function buildEpgFromJson(epgData, m3uChannels, playlistStats) {
   const pastCutoff = CONFIG.daysPast >= 0 ? now - (CONFIG.daysPast * 24 * 60 * 60 * 1000) : null;
   const futureCutoff = CONFIG.daysFuture > 0 ? now + (CONFIG.daysFuture * 24 * 60 * 60 * 1000) : null;
 
-  if (epgData.p && Array.isArray(epgData.p)) {
-    for (const prog of epgData.p) {
-      const channelIdx = prog[0];
-      const matchedM3uIds = poolMatchCache[channelIdx];
+  for (const prog of programmes) {
+    const channelIdx = prog[0];
+    const matchedM3uIds = poolMatchCache[channelIdx];
 
-      if (!matchedM3uIds) {
+    if (!matchedM3uIds) {
+      stats.filtered++;
+      continue;
+    }
+
+    const startFormatted = formatXmltvTime(prog[1]);
+    const stopFormatted = formatXmltvTime(prog[2]);
+
+    if (!startFormatted || !stopFormatted) {
+      stats.filtered++;
+      continue;
+    }
+
+    if (pastCutoff !== null) {
+      const stopDate = parseXmltvTime(stopFormatted);
+      if (stopDate && stopDate.getTime() < pastCutoff) {
         stats.filtered++;
         continue;
       }
+    }
 
-      const startFormatted = formatXmltvTime(prog[1]);
-      const stopFormatted = formatXmltvTime(prog[2]);
-
-      if (!startFormatted || !stopFormatted) {
+    if (futureCutoff !== null) {
+      const startDate = parseXmltvTime(startFormatted);
+      if (startDate && startDate.getTime() > futureCutoff) {
         stats.filtered++;
         continue;
       }
+    }
 
-      if (pastCutoff !== null) {
-        const stopDate = parseXmltvTime(stopFormatted);
-        if (stopDate && stopDate.getTime() < pastCutoff) {
-          stats.filtered++;
-          continue;
-        }
-      }
+    const title = safeEscapeXml(prog[3] || 'No Title');
+    const subtitle = prog[4] ? safeEscapeXml(prog[4]) : null;
+    const desc = prog[5] ? safeEscapeXml(prog[5]) : null;
 
-      if (futureCutoff !== null) {
-        const startDate = parseXmltvTime(startFormatted);
-        if (startDate && startDate.getTime() > futureCutoff) {
-          stats.filtered++;
-          continue;
-        }
-      }
+    for (const m3uId of matchedM3uIds) {
+      const progKey = `${m3uId}_${startFormatted}_${stopFormatted}`;
+      if (seenProgrammes.has(progKey)) continue;
+      seenProgrammes.add(progKey);
 
-      const title = safeEscapeXml(prog[3] || 'No Title');
-      const subtitle = prog[4] ? safeEscapeXml(prog[4]) : null;
-      const desc = prog[5] ? safeEscapeXml(prog[5]) : null;
+      let xml = `<programme start="${startFormatted}" stop="${stopFormatted}" channel="${safeEscapeXml(m3uId)}">`;
+      xml += `<title>${title}</title>`;
+      if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
+      if (desc) xml += `<desc>${desc}</desc>`;
+      xml += `</programme>`;
 
-      for (const m3uId of matchedM3uIds) {
-        const progKey = `${m3uId}_${startFormatted}_${stopFormatted}`;
-        if (seenProgrammes.has(progKey)) continue;
-        seenProgrammes.add(progKey);
-
-        let xml = `<programme start="${startFormatted}" stop="${stopFormatted}" channel="${safeEscapeXml(m3uId)}">`;
-        xml += `<title>${title}</title>`;
-        if (subtitle) xml += `<sub-title>${subtitle}</sub-title>`;
-        if (desc) xml += `<desc>${desc}</desc>`;
-        xml += `</programme>`;
-
-        output.push(`  ${xml}`);
-        stats.programmes++;
-      }
+      output.push(`  ${xml}`);
+      stats.programmes++;
     }
   }
 
